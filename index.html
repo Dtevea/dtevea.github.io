@@ -18,6 +18,9 @@
 })();
 </script>
 <title>Mi Control de Dinero</title>
+  <link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#0d0f13">
+<link rel="apple-touch-icon" href="icon-192.png">
 <style>
   /* ============ TEMA ============ */
   :root{
@@ -2687,6 +2690,11 @@
     document.addEventListener('DOMContentLoaded', iniciar);
   } else iniciar();
 })();
+</script>
+<script>
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(function () {});
+}
 </script>
 </body>
 </html>
