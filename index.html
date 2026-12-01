@@ -17,10 +17,10 @@
   } catch (e) {}
 })();
 </script>
-<title>Mi Control de Dinero</title>
-  <link rel="manifest" href="manifest.json">
+<link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#0d0f13">
 <link rel="apple-touch-icon" href="icon-192.png">
+<title>Mi Control de Dinero</title>
 <style>
   /* ============ TEMA ============ */
   :root{
@@ -445,6 +445,14 @@
         <span class="menu-icono" aria-hidden="true">🔔</span>
         <span>Recordatorios y prioridades</span>
       </button>
+    </div>
+    <div class="menu-grupo">
+      <div class="menu-titulo">Nube</div>
+      <button type="button" id="btnNube" class="menu-item">
+        <span class="menu-icono" aria-hidden="true">☁️</span>
+        <span id="textoBtnNube">Conectar nube</span>
+      </button>
+      <div class="hint" id="estadoNube" style="padding:0 12px;margin:2px 0 0;">Nube sin conectar.</div>
     </div>
     <div class="menu-grupo">
       <div class="menu-titulo">Edición</div>
@@ -1193,6 +1201,7 @@
         theme:state.theme,
         version:VERSION_FORMATO
       }));
+      marcarCambioNube();
       return true;
     } catch (e) {
       if (mostrarAviso !== false)
@@ -2657,6 +2666,179 @@
     });
   }
 
+  /* ---------- nube (Puter.js): sincronizacion entre dispositivos ---------- */
+  var CLAVE_NUBE = 'mcd:estado';
+  var CLAVE_SYNC = 'miControlDeDinero.v1.sync';
+  var sync = { updatedAt: 0, linked: false };
+  var promesaPuter = null;
+  var puterCargado = false;
+  var sincronizando = false;
+  var aplicandoNube = false;
+  var temporizadorNube = null;
+
+  function leerSync() {
+    try {
+      var s = JSON.parse(window.localStorage.getItem(CLAVE_SYNC) || 'null');
+      if (s && typeof s === 'object') {
+        sync.updatedAt = (typeof s.updatedAt === 'number' && isFinite(s.updatedAt)) ? s.updatedAt : 0;
+        sync.linked = (s.linked === true);
+      }
+    } catch (e) {}
+  }
+  function guardarSync() {
+    try { window.localStorage.setItem(CLAVE_SYNC, JSON.stringify(sync)); } catch (e) {}
+  }
+  function marcarCambioNube() {
+    if (aplicandoNube) return;
+    sync.updatedAt = Date.now();
+    guardarSync();
+    programarSubida();
+  }
+  function programarSubida() {
+    if (!sync.linked || !puterCargado) return;
+    clearTimeout(temporizadorNube);
+    temporizadorNube = setTimeout(function () { sincronizar(false); }, 1500);
+  }
+  function estadoNubeTexto(t) { var el = $('estadoNube'); if (el) el.textContent = t; }
+  function nubeConectada() {
+    try { return !!(puterCargado && typeof puter !== 'undefined' && puter.auth && puter.auth.isSignedIn()); }
+    catch (e) { return false; }
+  }
+  function actualizarBotonNube() {
+    var t = $('textoBtnNube');
+    if (t) t.textContent = nubeConectada() ? 'Sincronizar ahora' : 'Conectar nube';
+  }
+  function cargarPuter() {
+    if (promesaPuter) return promesaPuter;
+    promesaPuter = new Promise(function (resolver) {
+      if (typeof puter !== 'undefined') { puterCargado = true; resolver(true); return; }
+      var s = document.createElement('script');
+      s.src = 'https://js.puter.com/v2/';
+      s.onload = function () { puterCargado = (typeof puter !== 'undefined'); resolver(puterCargado); };
+      s.onerror = function () { resolver(false); };
+      document.head.appendChild(s);
+    });
+    promesaPuter.then(function (ok) { if (!ok) promesaPuter = null; });
+    return promesaPuter;
+  }
+  function localVacio() {
+    return state.movements.length === 0 && state.goals.length === 0 &&
+           state.reminders.length === 0 && state.initialBalance === 0;
+  }
+  function paqueteNube() {
+    return JSON.stringify({
+      v: 1,
+      updatedAt: sync.updatedAt,
+      initialBalance: state.initialBalance,
+      movements: state.movements,
+      goals: state.goals.map(function (g) {
+        var c = {};
+        for (var k in g) { if (k !== 'image') c[k] = g[k]; }
+        return c;
+      }),
+      reminders: state.reminders
+    });
+  }
+  function subirANube() {
+    if (!sync.updatedAt) { sync.updatedAt = Date.now(); guardarSync(); }
+    return puter.kv.set(CLAVE_NUBE, paqueteNube()).then(function () {
+      sync.linked = true; guardarSync();
+    });
+  }
+  function bajarDeNube(nube) {
+    var norm = normalizarEstado({
+      initialBalance: nube.initialBalance, movements: nube.movements,
+      goals: nube.goals, reminders: nube.reminders, theme: state.theme
+    });
+    var imagenes = {};
+    for (var i = 0; i < state.goals.length; i++) {
+      if (state.goals[i].image) imagenes[state.goals[i].id] = state.goals[i].image;
+    }
+    apilarDeshacer();
+    state.initialBalance = norm.initialBalance;
+    state.movements = norm.movements;
+    state.goals = norm.goals.map(function (g) {
+      if (!g.image && imagenes[g.id]) g.image = imagenes[g.id];
+      return g;
+    });
+    state.reminders = norm.reminders;
+    aplicandoNube = true;
+    guardarEstado();
+    aplicandoNube = false;
+    sync.updatedAt = nube.updatedAt;
+    sync.linked = true;
+    guardarSync();
+    renderizarTodo(true);
+  }
+  function sincronizar(manual) {
+    if (sincronizando || !nubeConectada()) return Promise.resolve();
+    sincronizando = true;
+    estadoNubeTexto('Sincronizando…');
+    return puter.kv.get(CLAVE_NUBE).then(function (crudo) {
+      var nube = null;
+      if (crudo) {
+        try { nube = (typeof crudo === 'string') ? JSON.parse(crudo) : crudo; } catch (e) { nube = null; }
+      }
+      if (nube && (typeof nube.updatedAt !== 'number' || !Array.isArray(nube.movements))) nube = null;
+      if (!nube) {
+        if (localVacio() && !manual) { sync.linked = true; guardarSync(); return 'igual'; }
+        return subirANube().then(function () { return 'subido'; });
+      }
+      if (!sync.linked) {
+        if (localVacio()) { bajarDeNube(nube); return 'bajado'; }
+        var usarNube = window.confirm('La nube ya tiene datos guardados.\n\nAceptar = usar los datos de la nube (reemplaza los de ESTE teléfono).\nCancelar = ver otras opciones.');
+        if (usarNube) { bajarDeNube(nube); return 'bajado'; }
+        var subir = window.confirm('¿Subir los datos de ESTE teléfono y reemplazar los que hay en la nube?\n\nAceptar = reemplazar la nube.\nCancelar = no hacer nada.');
+        if (subir) { sync.updatedAt = Date.now(); guardarSync(); return subirANube().then(function () { return 'subido'; }); }
+        return 'omitido';
+      }
+      if (nube.updatedAt > sync.updatedAt) { bajarDeNube(nube); return 'bajado'; }
+      if (nube.updatedAt < sync.updatedAt) return subirANube().then(function () { return 'subido'; });
+      return 'igual';
+    }).then(function (r) {
+      if (r === 'omitido') { estadoNubeTexto('Sincronización omitida.'); }
+      else {
+        estadoNubeTexto('Nube conectada · última sincronización ' + formatearHora(Date.now()));
+        if (r === 'bajado') avisar('Datos actualizados desde la nube.', 'ok');
+        else if (manual) avisar(r === 'subido' ? 'Datos guardados en la nube.' : 'Ya está todo sincronizado.', 'ok');
+      }
+    }).catch(function () {
+      estadoNubeTexto('No se pudo sincronizar. Se reintentará al abrir la app.');
+      if (manual) avisar('No se pudo sincronizar con la nube. Revisa tu conexión.', 'error');
+    }).then(function () { sincronizando = false; actualizarBotonNube(); });
+  }
+  function accionNube() {
+    cerrarMenu();
+    cargarPuter().then(function (ok) {
+      if (!ok) { avisar('No se pudo cargar el servicio de nube. Revisa tu conexión a internet.', 'error'); return; }
+      if (nubeConectada()) { sincronizar(true); return; }
+      puter.auth.signIn().then(function () {
+        actualizarBotonNube();
+        return sincronizar(true);
+      }).catch(function () {
+        avisar('No se completó el inicio de sesión en Puter.', 'error');
+      });
+    });
+  }
+  function iniciarNube() {
+    leerSync();
+    var b = $('btnNube');
+    if (b) b.addEventListener('click', accionNube);
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden && puterCargado && nubeConectada()) sincronizar(false);
+    });
+    window.addEventListener('online', function () {
+      cargarPuter().then(function (ok) { actualizarBotonNube(); if (ok && nubeConectada()) sincronizar(false); });
+    });
+    if (navigator.onLine === false) { estadoNubeTexto('Sin conexión: se usan los datos de este teléfono.'); return; }
+    cargarPuter().then(function (ok) {
+      actualizarBotonNube();
+      if (!ok) { estadoNubeTexto('No se pudo cargar el servicio de nube.'); return; }
+      if (nubeConectada()) sincronizar(false);
+      else estadoNubeTexto('Nube sin conectar. Abre ☰ y toca «Conectar nube».');
+    });
+  }
+
   /* ---------- iniciar ---------- */
   function iniciar() {
     var disponible = almacenamientoDisponible();
@@ -2676,6 +2858,7 @@
     seleccionarTipo('ingreso');
     renderizarTodo(true);
     conectarEventos();
+    iniciarNube();
 
     if (!disponible) {
       avisar('Aviso: almacenamiento local no disponible. Los datos no se conservarán al cerrar; usa «Exportar código» para respaldarlos.', 'error');
